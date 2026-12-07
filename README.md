@@ -6,6 +6,10 @@ This driver is using the serial port interface, based on the commands in the [`A
 ## Installation
 Install the package using `pip`, e.g. `pip install tomato-omega`. No further driver-specific steps are necessary.
 
+## Configuration
+- `address`: address of the COM/USB port, *Required*.
+- `channel`: `None`.
+
 ## Supported functions
 
 ### Capabilities
