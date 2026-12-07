@@ -3,31 +3,22 @@ import time
 from datetime import UTC, datetime
 from functools import wraps
 from threading import RLock
-from typing import Any
 
 import pint
 import serial
 import xarray as xr
-from tomato.driverinterface_3_0 import (
-    Attr,
-    ModelComponent,
-    ModelInterface,
-    Settings,
-    Status,
-)
-from tomato.driverinterface_3_0.decorators import coerce_val
+from tomato.driverinterface_3_0 import Attr, ModelComponent, ModelInterface, Settings
 
-READ_DELAY = 0.02
-SERIAL_TIMEOUT = 0.2
-READ_TIMEOUT = 2.0
+SERIAL_DELAY = 0.02
+SERIAL_TIMEOUT = 2.0
 logger = logging.getLogger(__name__)
 
 
-def read_delay(func):
+def serial_delay(func):
     @wraps(func)
     def wrapper(self: "Component", **kwargs):
-        if time.perf_counter() - self.last_action < READ_DELAY:
-            time.sleep(READ_DELAY)
+        if time.perf_counter() - self.last_action < SERIAL_DELAY:
+            time.sleep(SERIAL_DELAY)
         ret = func(self, **kwargs)
         self.last_action = time.perf_counter()
         return ret
@@ -36,44 +27,52 @@ def read_delay(func):
 
 
 class Settings(Settings):
+    action_interval: float = 1.0
     idle_measurement_interval: int | None = 10
 
 
 class DriverInterface(ModelInterface):
-    pass
+    def ComponentFactory(self, name, **kwargs):
+        if kwargs.get("channel", None) is not None:
+            raise ValueError("channel must be None")
+        return Component(self, name, **kwargs)
 
 
 class Component(ModelComponent):
     s: serial.Serial
+    portlock: RLock
     last_action: float
-    constants: dict
     units: str
     pressure: pint.Quantity
 
     def __init__(self, driver: ModelInterface, name: str, address: str, **kwargs: dict):
-        super().__init__(driver, name, **kwargs)
-
         self.s = serial.Serial(
             port=address,
             baudrate=115200,
             bytesize=8,
             stopbits=1,
+            write_timeout=None,
             timeout=SERIAL_TIMEOUT,
             exclusive=True,
         )
 
         self.last_action = time.perf_counter()
-        self.constants = {}
         self.portlock = RLock()
+        snr = self._comm(b"SNR\r\n")
+        _ser, _num, snum, _ = snr.split()
+        enq = self._comm(b"ENQ\r\n")
+        _usb, _fw, _minv, _to, _maxv, unit, ag, _ = enq.split()
 
-        ret = self._comm(b"SNR\r\n")
-        self.constants["serial"] = ret[0].split("=")[1].strip()
-
-        ret = self._comm(b"ENQ\r\n")
-        _minv, _to, _maxv, unit, ag = ret[2].split()
-        self.units = unit
+        super().__init__(driver, name, **kwargs)
+        self.constants["serial"] = snum
         self.constants["gauge"] = ag == "G"
+        self.units = unit
         self.task_list.put("measure")
+
+    def action_idle(self) -> None:
+        ret = self._comm(b"P\r\n")
+        val, unit, _ag, _ = ret.split()
+        self.pressure = pint.Quantity(f"{val} {unit}")
 
     def attrs(self, **kwargs: dict) -> dict[str, Attr]:
         attrs_dict = {
@@ -88,7 +87,7 @@ class Component(ModelComponent):
     def do_measure(self, **kwargs: dict) -> None:
         coords = {"uts": (["uts"], [datetime.now(UTC).timestamp()])}
         ret = self._comm(b"P\r\n")
-        val, unit, _ag = ret[0].split()
+        val, unit, _ag, _ = ret.split()
         self.pressure = pint.Quantity(f"{val} {unit}")
         data_vars = {
             "pressure": (["uts"], [float(val)], {"units": unit}),
@@ -98,54 +97,18 @@ class Component(ModelComponent):
             coords=coords,
         )
 
-    def get_attr(self, attr: str, **kwargs: dict) -> pint.Quantity:
-        if attr not in self.attrs():
-            raise AttributeError(f"Unknown attr: {attr!r}")
-        return getattr(self, attr)
-
-    @coerce_val
-    def set_attr(self, attr: str, val: Any, **kwargs: dict) -> None:
-        pass
-
-    def status(self, **kwargs: dict) -> Status:
-        connected: bool = self.s.is_open
-        if connected:
-            attrs = {attr: self.get_attr(attr) for attr in self.attrs()}
-            state = self.state
-            task = self.running_task
-        else:
-            attrs = {}
-            state = None
-            task = None
-
-        return Status(
-            connected=connected,
-            state=state,  # ty: ignore[invalid-argument-type]
-            can_submit=connected,
-            attrs=attrs,
-            task=task,
-        )
-
     def quit(self, **kwargs: dict) -> None:
         if self.s.is_open:
             logger.debug("%s: closing Socket", self.name)
             self.s.close()
 
-    @read_delay
-    def _comm(self, command: bytes) -> list[str]:
-        lines = []
-        t0 = time.perf_counter()
+    @serial_delay
+    def _comm(self, command: bytes) -> str:
         with self.portlock:
-            logger.debug("%s", command.rstrip())
+            logger.debug("%s: sending %s", self.name, command.rstrip())
             self.s.write(command)
-            # TODO: rewrite using read_until(sequence=b">")
-            while time.perf_counter() - t0 < READ_TIMEOUT:
-                lines += self.s.readlines()
-                logger.debug("%s", lines)
-                if b">" in lines:
-                    break
-                time.sleep(READ_DELAY)
-            else:
-                raise RuntimeError(f"Read took too long: {lines}")
-        lines = [i.decode().strip() for i in lines[:-1]]
-        return lines
+            time.sleep(SERIAL_DELAY)
+            ret = self.s.read_until(expected=b">")
+        data = ret.decode().strip()
+        logger.debug("%s: read %s", self.name, data)
+        return data
